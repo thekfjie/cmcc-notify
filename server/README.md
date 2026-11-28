@@ -43,6 +43,24 @@ docker compose up -d --build
 
 打开 `http://127.0.0.1:8080/`，使用 `auth_token` 对应的管理令牌登录。
 
+## 数据恢复
+
+部署配置由 `config.yaml` 管理。启用 `state_file` 后，管理界面保存的通道、通知组和应用以该状态文件为准。关联令牌文件属于同一实例。
+
+在服务的工作目录运行：
+
+```sh
+cmcc-notify data describe -config config.yaml
+cmcc-notify data check -config config.yaml -environment-file service.env
+cmcc-notify data export -config config.yaml -environment-file service.env \
+  -unit /etc/systemd/system/cmcc-notify.service -output /私有父目录/新目录
+cmcc-notify data verify -output /私有父目录/新目录
+```
+
+旧版二进制可搭配同一项目构建的 `cmcc-notify-data`，用法相同，省去 `data`。这些命令只使用本地数据。没有环境文件或 systemd 的部署可省略相应参数。引用环境变量提供凭据时，检查及导出需在具备对应环境变量的上下文运行，并把部署使用的环境文件加入包内。
+
+导出目录包含实例配置、当前持久状态、配置引用的 Secret 和选中的部署文件。根据私有清单中的 `source` 恢复原路径与所有权；更换工作目录时需同时修改配置和状态内对应路径。先执行校验，再用 `check` 离线验证能读到通道、组和应用。
+
 ## 配置
 
 ```yaml

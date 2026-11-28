@@ -15,11 +15,22 @@ import (
 	"github.com/thekfjie/cmcc-notify/cmcc"
 	"github.com/thekfjie/cmcc-notify/server/internal/config"
 	"github.com/thekfjie/cmcc-notify/server/internal/httpapi"
+	"github.com/thekfjie/cmcc-notify/server/internal/recovery"
 )
 
 var version = "dev"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "data" {
+		if err := recovery.Run(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "probe" {
 		if err := probe(); err != nil {
 			slog.Error("CMCC probe failed", "error", err)

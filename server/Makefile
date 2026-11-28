@@ -5,7 +5,7 @@ NPM ?= npm
 OUT ?= ../dist/cmcc-notify
 VERSION ?= dev
 
-.PHONY: test vet check build docker web-install web-check web-build
+.PHONY: test vet check build data-tool docker web-install web-check web-build
 
 test:
 	GOWORK=off $(GO) test ./...
@@ -27,6 +27,10 @@ web-build:
 build: check
 	@mkdir -p ../dist
 	GOWORK=off $(GO) build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(OUT) ./cmd/cmcc-notify
+
+data-tool:
+	@mkdir -p ../dist
+	GOWORK=off $(GO) build -trimpath -ldflags "-s -w" -o ../dist/cmcc-notify-data ./cmd/cmcc-notify-data
 
 docker:
 	docker build -f Dockerfile -t cmcc-notify/server:dev ..
