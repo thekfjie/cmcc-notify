@@ -6,6 +6,8 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -217,6 +219,7 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 	}
 	if allowed, retryAfter := s.allowApplicationRequest(application); !allowed {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		slog.Warn("cmcc_notify_rate_limited", "application", application.Name, "retry_after_sec", retryAfter)
 		writeError(w, http.StatusTooManyRequests, "application rate limit exceeded")
 		return
 	}
@@ -240,17 +243,24 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	result, batch, err := s.sendTextToTargets(ctx, targets, resolvedGroup, text)
 	if err != nil {
+		slog.Warn("cmcc_notify_submit_failed", "application", application.Name, "error_class", fmt.Sprintf("%T", err))
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	if batch != nil {
+		slog.Info("cmcc_notify_group_submitted", "application", application.Name,
+			"accepted_count", batch.AcceptedCount, "failed_count", batch.FailedCount)
 		writeJSON(w, batchStatus(*batch), notifyBatchResponse{Application: application.Name, batchSendResponse: *batch})
 		return
 	}
 	if !result.Accepted {
+		slog.Warn("cmcc_notify_not_accepted", "application", application.Name)
 		writeError(w, http.StatusBadGateway, "message was not accepted")
 		return
 	}
+	// This is a WebSocket write result, not a delivery receipt from CMCC.
+	slog.Info("cmcc_notify_submitted", "application", application.Name,
+		"message_id", result.MessageID, "delivery_confirmed", result.Acknowledged)
 	writeJSON(w, http.StatusAccepted, notifyResponse{Application: application.Name, SendResult: result})
 }
 

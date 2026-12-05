@@ -352,25 +352,33 @@ func sendMediaWithCompanionText(ctx context.Context, client *cmcc.Client, compan
 	return client.SendMedia(ctx, message)
 }
 
+// sendTextToTarget reconnects at most once only when the previous call
+// definitely did NOT send a text frame (ErrNotConnected, including preflight).
+// A failed socket write is ambiguous and must never be replayed automatically.
+func (s *Server) sendTextToTarget(ctx context.Context, account config.Account, content string) (cmcc.SendResult, error) {
+	client, err := s.connectedClient(ctx, account)
+	if err != nil {
+		return cmcc.SendResult{}, err
+	}
+	result, err := client.SendText(ctx, "", content)
+	if errors.Is(err, cmcc.ErrNotConnected) && ctx.Err() == nil {
+		client, err = s.connectedClient(ctx, account)
+		if err != nil {
+			return cmcc.SendResult{}, err
+		}
+		return client.SendText(ctx, "", content)
+	}
+	return result, err
+}
+
 func (s *Server) sendTextToTargets(ctx context.Context, targets []sendTarget, groupName, content string) (cmcc.SendResult, *batchSendResponse, error) {
 	if groupName == "" {
-		client, err := s.connectedClient(ctx, targets[0].Account)
-		if err != nil {
-			return cmcc.SendResult{}, nil, err
-		}
-		result, err := client.SendText(ctx, "", content)
+		result, err := s.sendTextToTarget(ctx, targets[0].Account, content)
 		return result, nil, err
 	}
 	response := &batchSendResponse{Mode: "channel_fanout", Group: groupName, Total: len(targets)}
 	for _, target := range targets {
-		client, clientErr := s.connectedClient(ctx, target.Account)
-		var result cmcc.SendResult
-		var sendErr error
-		if clientErr != nil {
-			sendErr = clientErr
-		} else {
-			result, sendErr = client.SendText(ctx, "", content)
-		}
+		result, sendErr := s.sendTextToTarget(ctx, target.Account, content)
 		item := channelSendResult{Channel: target.Account.Name, SendResult: result}
 		if sendErr != nil {
 			item.Error = sendErr.Error()
@@ -451,7 +459,7 @@ func (s *Server) client(account config.Account) (*cmcc.Client, error) {
 	if client := s.clients[account.Name]; client != nil {
 		return client, nil
 	}
-	client, err := cmcc.NewClient(account.APIKey, cmcc.Config{ServerURL: account.ServerURL, UploadURL: account.UploadURL})
+	client, err := cmcc.NewClient(account.APIKey, cmcc.Config{ServerURL: account.ServerURL, UploadURL: account.UploadURL, VerifyBeforeSend: true})
 	if err != nil {
 		return nil, err
 	}
@@ -503,6 +511,7 @@ func (s *Server) rebuildClients() error {
 			cancel()
 			return err
 		}
+		go s.observeGatewayEvents(clientsCtx, account.Name, client.Events())
 		go client.ReconnectLoop(clientsCtx)
 	}
 	return nil

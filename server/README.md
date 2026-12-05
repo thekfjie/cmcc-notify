@@ -189,6 +189,8 @@ curl -X POST http://localhost:8080/v1/send/media \
 HTTP `202 Accepted` 表示请求已写入 CMCC 网关；通知组部分通道失败时返回
 HTTP `207 Multi-Status`。这些状态不等于终端送达或已读回执。
 
+服务端在较久没有收到心跳时先验证连接，再发送通知；若连接无响应且通知正文尚未发送，会尝试重新连接一次。已经写入 WebSocket 的消息不会自动重发，以免产生重复通知。`journalctl -u cmcc-notify` 可查看 `cmcc_gateway_*` 连接和上游错误事件、`cmcc_notify_*` 的应用级提交状态及 `message_id`，但这些记录**不能证明手机最终收到**；日志不会记录 API Key、Token 或消息正文。
+
 ## 本地构建
 
 ```bash

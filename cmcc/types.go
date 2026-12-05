@@ -56,8 +56,11 @@ type SendResult struct {
 
 // Event is emitted by Client.Events for connection and inbound message state.
 type Event struct {
-	Kind        string
-	Message     *IncomingMessage
+	Kind    string
+	Message *IncomingMessage
+	// MessageID and Code are safe correlation metadata from gateway error frames.
+	MessageID   string
+	Code        string
 	Err         error
 	Attempt     int
 	NextRetryIn time.Duration

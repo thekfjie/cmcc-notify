@@ -35,6 +35,8 @@ type Config struct {
 	WriteTimeout     time.Duration
 	HeartbeatEvery   time.Duration
 	HeartbeatTimeout time.Duration
+	VerifyBeforeSend bool
+	PreflightTimeout time.Duration
 	MaxUploadBytes   int64
 }
 
@@ -69,6 +71,9 @@ func (c Config) withDefaults() Config {
 	if c.HeartbeatTimeout <= 0 {
 		c.HeartbeatTimeout = 10 * time.Second
 	}
+	if c.PreflightTimeout <= 0 {
+		c.PreflightTimeout = 4 * time.Second
+	}
 	if c.MaxUploadBytes <= 0 {
 		c.MaxUploadBytes = DefaultMaxUploadBytes
 	}
@@ -87,6 +92,7 @@ type Client struct {
 	conn      *websocket.Conn
 	connected bool
 	lastPong  time.Time
+	pongReady chan struct{} // closed and rotated when a pong arrives or connection ends
 
 	events chan Event
 	closed chan struct{}
@@ -99,10 +105,11 @@ func NewClient(apiKey string, cfg Config) (*Client, error) {
 	}
 	cfg = cfg.withDefaults()
 	return &Client{
-		apiKey: apiKey,
-		cfg:    cfg,
-		events: make(chan Event, 32),
-		closed: make(chan struct{}),
+		apiKey:    apiKey,
+		cfg:       cfg,
+		events:    make(chan Event, 32),
+		pongReady: make(chan struct{}),
+		closed:    make(chan struct{}),
 	}, nil
 }
 
@@ -311,18 +318,74 @@ func (c *Client) writeJSON(ctx context.Context, frame any) error {
 	defer c.writeMu.Unlock()
 	c.mu.RLock()
 	conn := c.conn
+	active := c.connected
 	c.mu.RUnlock()
-	if conn == nil || !c.Connected() {
+	if conn == nil || !active {
 		return ErrNotConnected
+	}
+	// A successful socket write on a half-open connection can otherwise be
+	// reported as Accepted even though the gateway never sees the frame.
+	// Verify a fresh application-level pong before *sending* a notification.
+	if body, ok := frame.(map[string]any); ok && body["type"] == "send" && c.cfg.VerifyBeforeSend {
+		if err := c.probeBeforeSend(ctx, conn); err != nil {
+			c.clearConnection(conn)
+			return err
+		}
 	}
 	deadline := time.Now().Add(c.cfg.WriteTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	if err := conn.SetWriteDeadline(deadline); err != nil {
+		c.clearConnection(conn)
 		return err
 	}
-	return conn.WriteJSON(frame)
+	if err := conn.WriteJSON(frame); err != nil {
+		// The notification's outcome is ambiguous after a failed write.
+		// Drop the broken connection, but never auto-replay this frame.
+		c.clearConnection(conn)
+		return err
+	}
+	return nil
+}
+
+// probeBeforeSend is called under writeMu. Only the ping is sent until a
+// matching connection has received a fresh pong. A timeout is a definite
+// pre-send failure, safe for the HTTP layer to reconnect and try once.
+func (c *Client) probeBeforeSend(ctx context.Context, conn *websocket.Conn) error {
+	c.mu.RLock()
+	fresh := time.Since(c.lastPong) < 5*time.Second
+	pong := c.pongReady
+	c.mu.RUnlock()
+	if fresh {
+		return nil
+	}
+	deadline := time.Now().Add(c.cfg.PreflightTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	if err := conn.WriteJSON(map[string]string{"type": "ping"}); err != nil {
+		return err
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-pong:
+		c.mu.RLock()
+		active := c.conn == conn && c.connected
+		c.mu.RUnlock()
+		if !active {
+			return ErrNotConnected
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return fmt.Errorf("%w: pre-send heartbeat timed out", ErrNotConnected)
+	}
 }
 
 func (c *Client) readLoop(conn *websocket.Conn) {
@@ -334,20 +397,21 @@ func (c *Client) readLoop(conn *websocket.Conn) {
 			return
 		}
 		var frame struct {
-			Type          string    `json:"type"`
-			ID            string    `json:"id"`
-			MessageID     string    `json:"messageId"`
-			From          string    `json:"from"`
-			Phone         string    `json:"phone"`
-			Content       string    `json:"content"`
-			Timestamp     int64     `json:"timestamp"`
-			MediaType     MediaType `json:"mediaType"`
-			MediaURL      string    `json:"mediaUrl"`
-			MediaFileName string    `json:"mediaFileName"`
-			ThumbnailURL  string    `json:"thumbnailUrl"`
-			MediaSize     int64     `json:"mediaSize"`
-			MediaMIMEType string    `json:"mediaMimeType"`
-			Message       string    `json:"message"`
+			Type          string          `json:"type"`
+			ID            string          `json:"id"`
+			MessageID     string          `json:"messageId"`
+			Code          json.RawMessage `json:"code"`
+			From          string          `json:"from"`
+			Phone         string          `json:"phone"`
+			Content       string          `json:"content"`
+			Timestamp     int64           `json:"timestamp"`
+			MediaType     MediaType       `json:"mediaType"`
+			MediaURL      string          `json:"mediaUrl"`
+			MediaFileName string          `json:"mediaFileName"`
+			ThumbnailURL  string          `json:"thumbnailUrl"`
+			MediaSize     int64           `json:"mediaSize"`
+			MediaMIMEType string          `json:"mediaMimeType"`
+			Message       string          `json:"message"`
 		}
 		if err := json.Unmarshal(payload, &frame); err != nil {
 			c.emit(Event{Kind: EventError, Err: err})
@@ -355,12 +419,16 @@ func (c *Client) readLoop(conn *websocket.Conn) {
 		}
 		if frame.Type == "pong" {
 			c.mu.Lock()
-			c.lastPong = time.Now()
+			if c.conn == conn {
+				c.lastPong = time.Now()
+				close(c.pongReady)
+				c.pongReady = make(chan struct{})
+			}
 			c.mu.Unlock()
 			continue
 		}
 		if frame.Type == "error" {
-			c.emit(Event{Kind: EventError, Err: errors.New(frame.Message)})
+			c.emit(Event{Kind: EventError, Err: errors.New(frame.Message), Code: strings.Trim(string(frame.Code), "\""), MessageID: frame.MessageID})
 			continue
 		}
 		if frame.Type != "message" && frame.Type != "text_message" && frame.Type != "media_message" {
@@ -403,7 +471,10 @@ func (c *Client) heartbeatLoop(conn *websocket.Conn) {
 				_ = conn.Close()
 				return
 			}
-			_ = c.writeJSON(context.Background(), map[string]string{"type": "ping"})
+			if err := c.writeJSON(context.Background(), map[string]string{"type": "ping"}); err != nil {
+				c.emit(Event{Kind: EventError, Err: err})
+				return
+			}
 		case <-c.closed:
 			return
 		}
@@ -418,6 +489,8 @@ func (c *Client) clearConnection(conn *websocket.Conn) {
 	}
 	c.conn = nil
 	c.connected = false
+	close(c.pongReady)
+	c.pongReady = make(chan struct{})
 	c.mu.Unlock()
 	_ = conn.Close()
 	c.emit(Event{Kind: EventDisconnected})
