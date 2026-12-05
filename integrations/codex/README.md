@@ -94,6 +94,7 @@ convenient. Create `~/.config/cmcc-notify/codex.json`:
 {
   "url": "https://notify.example.com",
   "application_token": "cn_app_...",
+  "enabled": true,
   "timeout_seconds": 2
 }
 ```
@@ -112,6 +113,18 @@ Test the generic path before editing Codex hooks:
 ```bash
 cmcc-notify-send --title "CMCC Notify 测试" --message "应用 Token 配置成功"
 ```
+
+Hook notifications have an independent user-level switch. It does not remove
+the Codex hook or affect manual sends:
+
+```bash
+cmcc-notify-send --hook-status
+cmcc-notify-send --hook-off
+cmcc-notify-send --hook-on
+```
+
+`CMCC_NOTIFY_CODEX_ENABLED=false` can also disable delivery for one shell or
+Codex invocation without modifying the private configuration file.
 
 ## 4. Add optional Codex hooks
 
@@ -203,6 +216,8 @@ exact command, and trust it if it is correct. The helper does not modify
 
 Only the project directory name and generic lifecycle status are sent by
 default. Prompt text, model output, commands and tool input are not forwarded.
+When Codex is started from the filesystem root, the generic context name is
+`Codex`; no repository path is required or hard-coded.
 
 ## Customize events and wording
 

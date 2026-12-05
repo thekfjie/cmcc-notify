@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Dict, Optional
 from urllib import error, parse, request
 
@@ -70,6 +71,26 @@ def load_config(path: Path) -> Dict[str, Any]:
     if not isinstance(loaded, dict):
         raise SenderError("private configuration must contain a JSON object")
     return loaded
+
+
+def save_config(path: Path, config: Dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=path.name + ".",
+            delete=False,
+        ) as temporary:
+            json.dump(config, temporary, ensure_ascii=False, indent=2)
+            temporary.write("\n")
+            temporary_path = Path(temporary.name)
+        os.chmod(temporary_path, 0o600)
+        temporary_path.replace(path)
+    except OSError as exc:
+        raise SenderError("cannot write the private configuration file") from exc
 
 
 def parse_bool(value: Any, default: bool) -> bool:
@@ -197,11 +218,16 @@ def event_settings(
     return merged
 
 
+def hooks_enabled(config: Dict[str, Any]) -> bool:
+    configured = setting(config, "CMCC_NOTIFY_CODEX_ENABLED", "enabled")
+    return parse_bool(configured, True)
+
+
 def project_context(payload: Dict[str, Any]) -> Dict[str, str]:
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd.strip():
         cleaned = cwd.rstrip("/\\")
-        project = Path(cleaned).name or cleaned
+        project = Path(cleaned).name if cleaned else "Codex"
     else:
         cwd = ""
         project = "Codex"
@@ -232,15 +258,34 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument("--message", help="notification message")
     cli.add_argument("--config", type=Path, help="private JSON configuration path")
     cli.add_argument("--timeout", type=float, help="HTTP timeout in seconds")
+    hook_control = cli.add_mutually_exclusive_group()
+    hook_control.add_argument(
+        "--hook-on", action="store_true", help="enable Codex hook notifications"
+    )
+    hook_control.add_argument(
+        "--hook-off", action="store_true", help="disable Codex hook notifications"
+    )
+    hook_control.add_argument(
+        "--hook-status", action="store_true", help="show Codex hook notification status"
+    )
     return cli
 
 
 def main() -> int:
     arguments = parser().parse_args()
+    config_path = (arguments.config or default_config_path()).expanduser()
     manual_mode = arguments.title is not None or arguments.message is not None
     hook_mode = not manual_mode
     try:
-        config = load_config((arguments.config or default_config_path()).expanduser())
+        config = load_config(config_path)
+        if arguments.hook_on or arguments.hook_off:
+            config["enabled"] = bool(arguments.hook_on)
+            save_config(config_path, config)
+            print("Codex hook notifications " + ("enabled." if arguments.hook_on else "disabled."))
+            return 0
+        if arguments.hook_status:
+            print("enabled" if hooks_enabled(config) else "disabled")
+            return 0
         timeout = timeout_seconds(config, arguments.timeout, hook_mode)
         if manual_mode:
             send_notification(
@@ -250,6 +295,9 @@ def main() -> int:
                 timeout,
             )
             print("Notification accepted by CMCC Notify.")
+            return 0
+
+        if not hooks_enabled(config):
             return 0
 
         payload = read_hook_input()

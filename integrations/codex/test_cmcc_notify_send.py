@@ -96,6 +96,16 @@ class SenderTest(unittest.TestCase):
             {"title": "Codex 已完成", "message": "example-project\n已完成当前任务"},
         )
 
+    def test_root_working_directory_uses_generic_codex_context(self) -> None:
+        completed = self.run_sender(stdin={"hook_event_name": "Stop", "cwd": "/"})
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(len(CaptureHandler.requests), 1)
+        self.assertEqual(
+            CaptureHandler.requests[0]["body"],
+            {"title": "Codex 已完成", "message": "Codex\n已完成当前任务"},
+        )
+
     def test_subagent_stop_is_disabled_by_default(self) -> None:
         completed = self.run_sender(
             stdin={"hook_event_name": "SubagentStop", "cwd": "/srv/project"}
@@ -168,6 +178,47 @@ class SenderTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0)
         self.assertEqual(completed.stdout, "")
         self.assertEqual(completed.stderr, "")
+
+    def test_hook_can_be_disabled_without_removing_codex_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "codex.json"
+            config.write_text(
+                json.dumps(
+                    {
+                        "url": self.url,
+                        "application_token": "cn_app_from_file",
+                        "enabled": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            environment = os.environ.copy()
+            environment.pop("CMCC_NOTIFY_URL", None)
+            environment.pop("CMCC_NOTIFY_APPLICATION_TOKEN", None)
+
+            disabled = self.run_sender(
+                "--config", str(config), "--hook-off", environment=environment
+            )
+            status = self.run_sender(
+                "--config", str(config), "--hook-status", environment=environment
+            )
+            hook = self.run_sender(
+                "--config",
+                str(config),
+                stdin={"hook_event_name": "Stop", "cwd": "/srv/project"},
+                environment=environment,
+            )
+
+            saved = json.loads(config.read_text(encoding="utf-8"))
+            mode = config.stat().st_mode & 0o777
+
+        self.assertEqual(disabled.returncode, 0)
+        self.assertEqual(status.stdout.strip(), "disabled")
+        self.assertEqual(hook.returncode, 0)
+        self.assertEqual(CaptureHandler.requests, [])
+        self.assertEqual(saved["application_token"], "cn_app_from_file")
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(mode, 0o600)
 
 
 if __name__ == "__main__":
